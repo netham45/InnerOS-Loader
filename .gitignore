@@ -1,0 +1,4 @@
+*.o
+*.bin
+*.elf
+phase3_smoke
