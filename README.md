@@ -1,112 +1,62 @@
-# Standalone PS5 Module Loader — retail 10.60
+# InnerOS Loader
 
-## Contents
+![InnerOS Banner](https://i.imgur.com/dEPe7Hf.png)
 
-- `phase3_runtime1060.c`: userland entry point and module lifecycle
-- `loader_bootstrap1060.inc`: **new** post-resume scratch-page mapping, direct
-  kernel-call bootstrap, kernel allocations, and code-page journal generation
-- `loader_runtime_support1060.inc`: only the shared temporary route, locator,
-  and attachment helpers needed by the loader (extracted from Phase 2)
-- `phase2_router1060.c`, `phase3_module1060.c`: unchanged existing format,
-  generation/ownership contracts, module routing and SHA-256 validation
-- `phase3_hello.blob`: the separately loaded 64 MiB demo module file
-- `phase3_smoke.c`: offline blob, mapping-layout, and state-machine tests
-- `include/`, `firmware_profile1060.c`, `kdlsym.c`, `paging.c`, `util.c`:
-  retail 10.60 profile and kernel/firmware helpers
+---
 
-No `break_hv_payload`, `hv_1060.c`, `main.c`, carrier ELF, or hypervisor payload
-is required to **build** this tree. The runtime still requires the hypervisor
-to have been disabled by a separate, compatible payload on the same boot and
-requires functional PS5 kernel read/write primitives.
+## About InnerOS
 
-## Build
+[InnerOS](https://netham45.org/inneros.html) runs unmodified x86-64 Linux distributions and applications on PlayStation 5 without replacing GameOS. A modified Linux Kernel Library (LKL) provides Linux syscalls, process semantics, and memory management while GameOS handles scheduling and hardware access. Linux code executes directly on the console's x86-64 processor.
 
-Requires a PS5 Payload SDK installation and a C toolchain. This archive does
-**not** contain a prebuilt PS5 ELF because the SDK was unavailable when it was
-packaged.
+The PS5 configuration runs as a foreground game session, with a Linux desktop, graphics, audio, input, storage, and networking provided through the InnerOS components. FreeBSD is also supported as a development host. InnerOS releases are free; [Patreon](https://www.patreon.com/InnerOS) is an optional way to support development.
+
+
+---
+
+## About This Repo
+
+**InnerOS-Loader** contains the PS5 kernel module loader used as the source for InnerOS's production loader. It installs a kernel-resident module after the console's hypervisor has been disabled, manages its mappings and initialization, and provides the entry point used to start the InnerOS core.
+
+The production `loader.elf` is built by [InnerOS-Kernel](https://github.com/netham45/InnerOS-Kernel), which checks out a pinned revision of this source and applies its InnerOS-specific loader patches. [InnerOS-Launcher](https://github.com/netham45/InnerOS-Launcher) then bundles that loader with the Linux core and the other runtime components. The public launcher handles normal sessions; this repository is for loader development.
+
+The loader targets retail PS5 firmware **10.60**.
+
+---
+
+## Technical Usage
+
+### Build the loader
+
+Install the PS5 Payload SDK and a compatible C toolchain, then run:
 
 ```sh
 export PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk
-make release
+make module_loader.elf
 ```
 
-Outputs:
-
-```
-module_loader.elf    # standalone runtime for a PS5 ELF loader
-phase3_hello.blob    # the demonstration module file (also included here)
-```
-
-To run the host-only tests (no PS5 SDK needed):
+For the native tests of the loader's module format, mapping checks, and state machine:
 
 ```sh
 make host-smoke
 ```
 
-## Usage
+### InnerOS integration
 
-1. Use your **separate** Byepervisor-Reborn build to defeat the hypervisor;
-   complete rest/resume first. No module-loader-enabled carrier is required.
-2. Copy `phase3_hello.blob` to the PS5 at
-   `/data/module-loader/phase3_hello.blob` (create the directory if necessary).
-   This path can be overridden at compile time via `PHASE3_BLOB_PATH`.
-3. Execute `module_loader.elf` in a fresh post-resume payload process. It
-   checks the retail 10.60 profile and stock syscall entries, then prepares
-   its own kernel mappings, allocations, and page journal.
-4. The loader validates the full module file, copies and verifies its image,
-   publishes RX code pages, attaches a process-local syscall vector, calls
-   init (private syscall 500) and hello (private syscall 504), then restores
-   the original process vector. It keeps the module backing pinned for later
-   discovery, just like the original Phase 3 demo.
+The production loader is assembled in the kernel repository using:
 
-The loader stores its own retained locator in the kernel data cave at the
-original Phase 2 offset. This is a loader-owned record **created after**
-Byepervisor, not an input that Byepervisor has to provide. A subsequent run
-can rediscover a detached PREPARED module, but refuses an already-initialized
-module or an unexpected/corrupt locator. Run only one loader instance at a
-time; it is not a concurrent module manager.
+- [`ps5/build_module_loader.py`](https://github.com/netham45/InnerOS-Kernel/blob/master/ps5/build_module_loader.py) to build from a pinned copy of this source.
+- [`ps5/release/loader.json`](https://github.com/netham45/InnerOS-Kernel/blob/master/ps5/release/loader.json) to select the release patches and options.
+- [The kernel loader workflow](https://github.com/netham45/InnerOS-Kernel/blob/master/.github/workflows/loader.yml) to publish `loader.elf` with its build manifest.
 
-## What changed from the combined repo
+In the release configuration, the loader reads the core from `/data/inneros/core/lkl-core-ps5.blob` and session options from `/data/inneros/core/session.cfg`. The launcher stages these files and handles kernel initialization as part of starting a Linux session.
 
-The original `phase3_runtime_release.elf` rejected an unprepared console
-because `hv_1060.c` had to create an executable scratch page, prepare the
-reserved CFI pages, allocate three blocks (`code`, `state`, `clone`), and
-write a flexible mapping journal **before** the rest/resume transition.
+This code uses firmware-specific kernel interfaces and requires a compatible jailbroken console with kernel read/write access and the hypervisor disabled.
 
-The standalone runtime now owns those operations:
+---
 
-- Initializes the kernel page-table DMAP from the live proc-0 pmap.
-- Creates its executable scratch page via the original 16 KiB pipe-buffer
-  approach; validates and makes the page and required CFI mappings writable
-  and executable after rest/resume.
-- Performs an all-core guest-TLB/instruction synchronization through the
-  existing temporary stock CFI thunk before running code from that page.
-- Calls the 10.60 kernel allocator through a temporary **process-private**
-  syscall vector, requests code/state/clone backing, and retries allocations
-  where broad mappings cannot support the required 4 KiB page journal.
-- Journals every code-page mapping and validates readback, then hands the
-  resulting prepared record to the existing Phase 3 installer.
-- Does not read carrier-created runtime-exec/preallocation records.
+## Credits
 
-Because the kernel and SDK are highly firmware-specific, the code remains
-**only for regular retail 10.60**: firmware `0x10600006`, SoC `0x00840f80`,
-16 CPU profile. Not PS5 Pro, not another firmware.
+PS5 platform and hypervisor groundwork comes from [Byepervisor-Reborn](https://github.com/PS5Dev/Byepervisor-Reborn) and the wider PS5 homebrew community.
 
-## Limitations
+License: **GPL-3.0-or-later**. See [COPYING](COPYING) and the source headers for copyright notices.
 
-The original loader implements a **single demonstration module** with a
-fixed on-console blob path; it is not a general multi-module service. It does
-not implement unloading, freeing pinned backing, concurrent loader execution,
-or automatic recovery from a failed kernel mapping or CFI restoration. It
-cannot safely recover from every failure path. The original accepted live
-Phase 3 run exercised the *combined carrier* on one console; it does **not**
-validate this new standalone bootstrap.
-
-## Provenance and license
-
-Extracted from
-[Byepervisor-Reborn-Module-Loader](https://github.com/netham45/Byepervisor-Reborn-Module-Loader),
-which derives from [PS5Dev/Byepervisor-Reborn](https://github.com/PS5Dev/Byepervisor-Reborn)
-and earlier GPL-3.0 PS5 homebrew projects. The original loader state-machine,
-module decoder, and firmware offsets were carried over. GPL-3.0 license text
-is in `COPYING`; retain upstream notices and attributions when redistributing.
